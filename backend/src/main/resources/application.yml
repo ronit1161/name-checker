@@ -1,0 +1,55 @@
+spring:
+  application:
+    name: username-checker
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/username_checker?useUnicode=true&characterEncoding=utf8&connectionTimeZone=UTC}
+    username: ${DB_USERNAME:root}
+    password: ${DB_PASSWORD:}
+    hikari:
+      pool-name: UsernameCheckerPool
+      maximum-pool-size: ${DB_POOL_SIZE:10}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  jackson:
+    default-property-inclusion: non_null
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      timeout: ${REDIS_TIMEOUT:1s}
+
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
+app:
+  redis:
+    availability-cache-ttl: ${REDIS_CACHE_TTL:30s}
+    cache-enabled: ${REDIS_CACHE_ENABLED:true}
+  bloom:
+    enabled: ${BLOOM_ENABLED:true}
+    name: ${BLOOM_FILTER_NAME:username:existence:v1}
+    expected-insertions: ${BLOOM_EXPECTED_INSERTIONS:100000}
+    false-positive-probability: ${BLOOM_FALSE_POSITIVE_PROBABILITY:0.01}
+    initialization-batch-size: ${BLOOM_INITIALIZATION_BATCH_SIZE:500}
+    initialization-timeout: ${BLOOM_INITIALIZATION_TIMEOUT:10m}
+    authoritative-negatives-enabled: ${BLOOM_AUTHORITATIVE_NEGATIVES_ENABLED:false}
+    ready-key: ${BLOOM_READY_KEY:username:bloom:ready}
+  cors:
+    allowed-origin: ${FRONTEND_ORIGIN:http://localhost:5173}
+  username:
+    max-length: ${USERNAME_MAX_LENGTH:64}
+
+logging:
+  level:
+    root: INFO
+    com.usernamechecker: INFO
+  structured:
+    format:
+      console: logstash
