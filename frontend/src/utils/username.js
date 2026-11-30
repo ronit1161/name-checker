@@ -1,12 +1,14 @@
-const configuredMaxLength = Number(import.meta.env.VITE_USERNAME_MAX_LENGTH || 64);
-export const USERNAME_MAX_LENGTH = Number.isInteger(configuredMaxLength)
-  ? Math.min(64, Math.max(1, configuredMaxLength))
-  : 64;
-const USERNAME_PATTERN = /^[A-Za-z0-9_]+$/;
+const USERNAME_PATTERN = /^[A-Za-z0-9]+$/;
 
-export function validateUsername(value) {
-  if (!value) return 'Enter a username to check.';
-  if (value.length > USERNAME_MAX_LENGTH) return `Use ${USERNAME_MAX_LENGTH} characters or fewer.`;
-  if (!USERNAME_PATTERN.test(value)) return 'Use letters, numbers, and underscores only.';
+export function getUsernameValidationError(username) {
+  if (username.length === 0) {
+    return '';
+  }
+  if (username.length < 4 || username.length > 16) {
+    return 'Use between 4 and 16 characters.';
+  }
+  if (!USERNAME_PATTERN.test(username)) {
+    return 'Use English letters and numbers only. Spaces and symbols are not allowed.';
+  }
   return '';
 }
