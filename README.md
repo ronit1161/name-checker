@@ -1,128 +1,299 @@
-# Username Availability Checker
+# Username Checker
 
-An exact, case-sensitive username existence checker. It does not register users, authenticate users, or manage profiles.
+A small web application that checks whether a username is already registered. The React frontend provides immediate input feedback and debounces requests. The Spring Boot backend validates and normalizes each request, then uses Redis and an in-memory Bloom Filter to reduce MySQL lookups. MySQL remains the authoritative data store.
 
-## Requirements
+## Contents
 
-- Java 21 and Maven 3.9+
-- Node.js 22.12+ and npm
-- MySQL 8.0+
-- Redis 7 (or Docker Compose)
-- Python 3 for the optional local benchmark
+- [Technology](#technology)
+- [Architecture and request flow](#architecture-and-request-flow)
+- [Username rules](#username-rules)
+- [REST API](#rest-api)
+- [Repository layout](#repository-layout)
+- [Run locally](#run-locally)
+- [Configuration](#configuration)
+- [Database](#database)
+- [Redis cache](#redis-cache)
+- [Bloom Filter](#bloom-filter)
+- [Tests and builds](#tests-and-builds)
+- [Known limitations](#known-limitations)
 
-## 1. Initialize MySQL
+## Technology
 
-```sh
-mysql -u root -p < database/schema.sql
-mysql -u root -p username_checker < database/sample-data.sql
+| Area | Technology |
+| --- | --- |
+| Frontend | React 19, JavaScript, Vite 8 |
+| Backend | Java 21, Spring Boot 3.5, Maven |
+| HTTP API | Spring MVC REST |
+| Persistence | Spring Data JPA, Hibernate, MySQL |
+| Schema management | Flyway |
+| Cache | Spring Data Redis / `StringRedisTemplate` |
+| Fast membership check | Thread-safe in-memory Bloom Filter |
+
+The current application is a single Spring Boot service. There is no API Gateway, load balancer, authentication, or authorization. Registration stores a username only; the application has no password, profile, or login features.
+
+## Architecture and request flow
+
+```mermaid
+flowchart LR
+    User --> React[React input]
+    React -->|valid input after 300 ms debounce| Vite[Vite /api proxy]
+    Vite --> API[Spring Boot REST API]
+    API --> Validate[Validate and lowercase]
+    Validate --> Cache{Redis availability cache}
+    Cache -->|hit| Response[Availability response]
+    Cache -->|miss| Bloom{Bloom Filter ready?}
+    Bloom -->|definitely absent| CacheWrite[Cache available]
+    Bloom -->|possibly present or unavailable| MySQL[(MySQL)]
+    MySQL --> CacheWrite
+    CacheWrite --> Response
 ```
 
-The `username` column is `VARCHAR(64)` with `utf8mb4_0900_bin` collation and a unique B-tree index. This preserves `Ronit`, `ronit`, and `RONIT` as different values. Hibernate validates the schema at startup; it does not create or alter it.
+The frontend retains the input spelling when it displays the result. The backend normalizes a valid username to lowercase for cache and database lookups. A Bloom Filter positive is only a possibility and is always checked in MySQL. Redis failures, Bloom lookup failures, and an unready Bloom Filter fall back to MySQL.
 
-Start Redis for the optional cache and Bloom Filter:
+After each request completes, the frontend displays its observed round-trip latency. This is measured from the browser when the request begins until the response body is read, so it includes local network and Vite proxy time as well as backend processing; it is not a server-only timing metric.
 
-```sh
-docker compose up -d redis
+The availability JSON body remains `{ "username": "...", "available": true|false }`. Diagnostic headers provide `X-Username-Availability-Source`, `X-Username-Cache-Status`, `X-Username-Bloom-Status`, `X-Username-Database-Queried`, and `X-Username-Backend-Latency-Ms` so the lookup panel can accurately show the backend path and processing time.
+
+## Username rules
+
+Usernames must:
+
+- Be 4–16 characters long.
+- Contain ASCII English letters (`A-Z`, `a-z`) and digits (`0-9`) only.
+- Contain no spaces, underscores, punctuation, or Unicode letters.
+- Be treated case-insensitively.
+
+The frontend repeats these rules for quick feedback, but backend validation is authoritative. Neither side silently trims or rewrites invalid input. The backend converts valid values to lowercase using `Locale.ROOT` before lookup.
+
+## REST API
+
+### Check availability
+
+```http
+GET /api/v1/usernames/availability?username=Rohan123
 ```
 
-The application still starts and checks usernames through MySQL if Redis is unavailable. Bloom Filter negative answers are disabled by default because this repository has no synchronized username write API; enable `BLOOM_AUTHORITATIVE_NEGATIVES_ENABLED` only when every writer maintains the filter before transaction commit.
+Available response (`200 OK`):
 
-## 2. Start the backend
+```json
+{
+  "username": "Rohan123",
+  "available": true
+}
+```
 
-In a terminal from the project root, set the local MySQL connection and start Spring Boot:
+Taken response (`200 OK`):
+
+```json
+{
+  "username": "Rohan123",
+  "available": false
+}
+```
+
+Invalid username response (`400 Bad Request`):
+
+```json
+{
+  "error": "INVALID_USERNAME",
+  "message": "Username must contain 4 to 16 ASCII letters or digits."
+}
+```
+
+A missing `username` parameter also returns HTTP 400 with error code `MISSING_PARAMETER`. Unexpected backend errors return HTTP 500 with a generic response; internal exception details are logged server-side rather than included in the response.
+
+### Register a username
+
+```http
+POST /api/v1/users/register
+Content-Type: application/json
+
+{"username":"Rohan123"}
+```
+
+Successful registration returns `201 Created` and preserves the submitted casing in the response. The backend stores the normalized lowercase username.
+
+```json
+{
+  "username": "Rohan123",
+  "message": "Username registered successfully"
+}
+```
+
+A duplicate returns `409 Conflict`:
+
+```json
+{
+  "message": "Username is already taken"
+}
+```
+
+Invalid registration input returns HTTP 400 using the `ApiErrorResponse` shape. Registration does not depend on a prior availability check; MySQL's unique constraint safely resolves concurrent attempts.
+
+Example request from a terminal:
 
 ```sh
-export DB_URL='jdbc:mysql://localhost:3306/username_checker?useUnicode=true&characterEncoding=utf8&connectionTimeZone=UTC'
-export DB_USERNAME='root'
+curl --get 'http://localhost:8080/api/v1/usernames/availability' \
+  --data-urlencode 'username=Rohan123'
+```
+
+## Repository layout
+
+```text
+frontend/
+  src/
+    hooks/useUsernameAvailability.js   # Debounce, cancellation, stale-response protection
+    pages/UsernameChecker.jsx           # Main checker UI and status states
+    services/usernameService.js         # HTTP API client
+    styles/index.css                    # Responsive styling
+    utils/username.js                   # Frontend-only input feedback
+  .env.example
+  package.json
+  vite.config.js
+
+backend/
+  src/main/java/com/usernamechecker/
+    controller/                         # REST endpoint
+    dto/                                 # API request/response shapes
+    entity/                              # JPA Username entity
+    exception/                           # Central REST exception handling
+    repository/                          # Spring Data repository and Bloom scan projection
+    service/                             # Availability, registration, Redis cache, Bloom Filter
+    validation/                          # Validation and normalization
+  src/main/resources/
+    application.yml                     # Database, Redis, and app settings
+    db/migration/V1__create_usernames_table.sql
+  src/test/java/com/usernamechecker/    # Unit, MVC, and opt-in MySQL tests
+  pom.xml
+```
+
+## Run locally
+
+Requirements: Java 21, Maven, Node.js, npm, MySQL 8.0.16 or newer, and optionally Redis. Use a local development database; do not point this application at production data while testing.
+
+### 1. Configure the backend
+
+Set the required database credentials and any non-default service locations in the environment. Example for a local MySQL instance:
+
+```sh
+export DB_HOST=localhost
+export DB_PORT=3306
+export DB_NAME=username_checker
+export DB_USERNAME=root
 export DB_PASSWORD='your-local-password'
-cd backend
-mvn spring-boot:run
 ```
 
-The API listens on `http://localhost:8080`. Set `FRONTEND_ORIGIN` if the frontend uses a different origin. Set `USERNAME_MAX_LENGTH` to a value from 1 to 64 if the application should accept a smaller maximum.
+Start Spring Boot from the repository root:
 
-Redis configuration includes `REDIS_HOST`, `REDIS_PORT`, `REDIS_TIMEOUT`, `REDIS_CACHE_TTL` (default `30s`), and `REDIS_CACHE_ENABLED`. Bloom settings include `BLOOM_ENABLED`, `BLOOM_EXPECTED_INSERTIONS`, `BLOOM_FALSE_POSITIVE_PROBABILITY`, `BLOOM_FILTER_NAME`, `BLOOM_INITIALIZATION_BATCH_SIZE`, and `BLOOM_INITIALIZATION_TIMEOUT`. Bloom negatives remain verified against MySQL even if `BLOOM_AUTHORITATIVE_NEGATIVES_ENABLED=true`, because this project cannot synchronize external database writers.
+```sh
+mvn -f backend/pom.xml spring-boot:run
+```
 
-## 3. Start the frontend
+The backend listens on port 8080 by default. Flyway applies the migration on startup, and Hibernate validates the schema; Hibernate does not create or alter tables. The database must be compatible with the migration. See [Database](#database).
 
-In another terminal from the project root:
+### 2. Configure and run the frontend
+
+In a second terminal:
 
 ```sh
 cd frontend
 npm install
+cp .env.example .env.local
 npm run dev
 ```
 
-Open `http://localhost:5173`. The page checks valid input after a 350 ms debounce. Set `VITE_API_BASE_URL` if the backend is not at `http://localhost:8080`. If using a backend length below 64, set `VITE_USERNAME_MAX_LENGTH` to the same value.
+Open the URL printed by Vite (normally `http://localhost:5173`). Vite forwards `/api` requests to `VITE_API_BASE_URL`, which defaults to `http://localhost:8080` in the example file. Adjust `VITE_DEBOUNCE_DELAY_MS` to change the pause before a request; it defaults to 300 milliseconds.
 
-## Run automated checks
+The Vite proxy is for local development. A separately hosted frontend needs same-origin `/api` routing or a backend CORS policy for the frontend origin. The backend currently has no CORS configuration.
+
+### 3. Stop local services
+
+Stop the frontend and backend with `Ctrl+C` in their terminals. Stop MySQL and Redis using the same local service manager or process used to start them.
+
+## Configuration
+
+### Backend environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DB_HOST` | `localhost` | MySQL host |
+| `DB_PORT` | `3306` | MySQL port |
+| `DB_NAME` | `username_checker` | Database name |
+| `DB_USERNAME` | Required | MySQL username |
+| `DB_PASSWORD` | Required | MySQL password |
+| `REDIS_HOST` | `localhost` | Redis host |
+| `REDIS_PORT` | `6379` | Redis port |
+| `REDIS_CONNECT_TIMEOUT` | `1s` | Redis connection timeout |
+| `REDIS_TIMEOUT` | `1s` | Redis command timeout |
+| `REDIS_CACHE_TTL` | `30s` | Availability cache entry lifetime |
+| `BLOOM_FILTER_ENABLED` | `true` | Enable startup Bloom Filter use |
+| `BLOOM_FILTER_EXPECTED_CAPACITY` | `1000000` | Expected number of usernames |
+| `BLOOM_FILTER_FALSE_POSITIVE_PROBABILITY` | `0.01` | Target false-positive probability |
+| `BLOOM_FILTER_INITIALIZATION_BATCH_SIZE` | `1000` | Rows loaded per keyset batch |
+
+### Frontend environment variables
+
+| Variable | Default in `.env.example` | Purpose |
+| --- | --- | --- |
+| `VITE_API_BASE_URL` | `http://localhost:8080` | Target for Vite's local `/api` proxy |
+| `VITE_DEBOUNCE_DELAY_MS` | `300` | Delay before an availability request |
+
+Do not commit `.env.local` or credentials. The repository `.gitignore` excludes local environment files.
+
+## Database
+
+MySQL is the source of truth. Flyway migration `V1__create_usernames_table.sql` creates `usernames` with:
+
+- `id`: auto-increment `BIGINT` primary key.
+- `username`: `VARCHAR(16)`, ASCII character set, `ascii_general_ci` collation, `NOT NULL`, unique, and constrained to 4–16 ASCII alphanumeric characters.
+- `created_at`: database-generated timestamp.
+
+The migration uses `CHECK` constraints and requires MySQL 8.0.16 or newer for those constraints to be enforced. The unique database constraint protects against duplicate usernames independently of application logic.
+
+Use the standard Flyway-managed schema for normal development. If a local database predates this migration or has a different table definition, do not bypass schema checks against valuable data; use a disposable database and resolve the schema mismatch first.
+
+## Redis cache
+
+`UsernameAvailabilityCache` stores normalized username results under keys with prefix `username:availability:v1:`. Values are `AVAILABLE` or `TAKEN`, and both expire after the configured TTL. Invalid usernames are rejected before the cache is consulted. Redis read/write/invalidation failures are logged and treated as best-effort failures; availability checking continues without Redis.
+
+After a successful registration transaction commits, the normalized username is added to the Bloom Filter and its Redis availability key is invalidated. Redis invalidation is best-effort if Redis is unavailable; in that case an old cached result may remain until its TTL expires.
+
+## Bloom Filter
+
+The Bloom Filter is an in-memory, thread-safe structure in the single Spring Boot instance. Its bit count and hash count are derived from the expected capacity and configured false-positive probability. SHA-256-derived double hashing selects bits; atomic bit updates support concurrent reads and writes.
+
+At application startup, `UsernameBloomFilterInitializer` loads username/id projections from MySQL in keyset batches and normalizes each username. The filter is marked ready only after the full scan succeeds. Until then, or if initialization fails, availability checks go directly to MySQL. A definite negative skips MySQL; a possible match is always confirmed there.
+
+The filter is a snapshot, not a persistent or distributed index. The registration service updates it after a successful database commit. Writes made outside the application after startup can cause false negatives unless the filter is refreshed. Deleting usernames is not supported; Bloom Filters do not support removing individual entries.
+
+## Tests and builds
+
+Frontend production build:
 
 ```sh
 cd frontend
-npm test
 npm run build
-
-cd ../backend
-mvn clean verify
 ```
 
-The opt-in MySQL repository integration test runs when `DB_TEST_URL` is set. For example, point it at a disposable database initialized with the schema:
+There is currently no frontend automated test script. Frontend validation and API request handling are in separate utility/service modules to keep them straightforward to test.
+
+Backend tests and verification:
 
 ```sh
-DB_TEST_URL='jdbc:mysql://localhost:3306/username_checker_test?connectionTimeZone=UTC' \
-DB_TEST_USERNAME='root' DB_TEST_PASSWORD='your-local-password' \
-mvn -Dtest=UsernameRepositoryMySqlIntegrationTest test
+mvn -f backend/pom.xml verify
 ```
 
-See [DATABASE_DESIGN.md](docs/DATABASE_DESIGN.md) for MySQL 8 verification commands.
+Controller and service unit tests do not require MySQL. The repository and full API MySQL integration tests are opt-in through `MYSQL_TEST_URL`, `MYSQL_TEST_USERNAME`, and `MYSQL_TEST_PASSWORD`; point these at a disposable database with the Flyway schema. Do not use production credentials for tests.
 
-## Reproduce the benchmark
+## Known limitations
 
-The benchmark drops/recreates `usernames` only in its dedicated benchmark database. Do not point it at production or the development database.
+- Registration accepts a username only; there are no passwords, profiles, or login features.
+- Availability caching is bounded by TTL. Database changes made outside this application can make cached results stale until expiry.
+- Bloom Filter negatives depend on a complete, current startup snapshot. External insertions after startup are not synchronized.
+- Redis is optional for availability, but Bloom Filter performance and cache performance depend on the local services being reachable and the filter initializing successfully.
+- The backend has no CORS policy. Local development uses the Vite proxy; a separate production frontend requires same-origin routing or a deliberate CORS configuration.
+- The application has no API Gateway or load balancer and is intended to run as one Spring Boot instance.
 
-```sh
-# From the project root. Configure credentials for a local disposable MySQL server.
-export DB_HOST='127.0.0.1'
-export DB_PORT='3306'
-export DB_USERNAME='root'
-export DB_PASSWORD='your-local-password'
+## Current workspace run note
 
-# Seed 500 deterministic usernames first.
-python3 database/benchmark.py --rows 500 --seed-only
-```
-
-Start a second backend instance against the benchmark database (use another port if the development backend is running):
-
-```sh
-export DB_URL='jdbc:mysql://localhost:3306/username_checker_benchmark?useUnicode=true&characterEncoding=utf8&connectionTimeZone=UTC'
-export SERVER_PORT='8081'
-cd backend
-mvn spring-boot:run
-```
-
-In another terminal, run 100 requests for each lookup type at all requested concurrency levels:
-
-```sh
-# From the project root, in a terminal where the benchmark API is running.
-DB_HOST=127.0.0.1 DB_PORT=3306 DB_USERNAME=root DB_PASSWORD='your-local-password' \
-python3 database/benchmark.py --rows 500 --database username_checker_benchmark \
-  --base-url http://127.0.0.1:8081 --requests 100 \
-  --concurrency 1 10 25 50 100 --skip-seed \
-  --output docs/performance-baseline-500.json
-```
-
-The script emits one JSON result per lookup type and concurrency pair. It supports `--rows 10000`, `100000`, `500000`, or `1000000` subject to available disk, time, and database capacity. The committed baseline uses 500 rows and is not a projection to larger datasets.
-
-## API
-
-```http
-GET /api/v1/usernames/check?username=ronit
-```
-
-The response includes `username`, `available`, `message`, and `responseTimeMs`. Invalid input returns HTTP 400; unexpected server/data-access errors return HTTP 500. `responseTimeMs` measures the service repository call, not end-to-end API latency.
-
-See [API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md), [PROJECT_OVERVIEW.md](docs/PROJECT_OVERVIEW.md), [INITIAL_ARCHITECTURE.md](docs/INITIAL_ARCHITECTURE.md), and [FINAL_IMPLEMENTATION_REPORT.md](docs/FINAL_IMPLEMENTATION_REPORT.md) for details and current verification results.
-
-See [REDIS_IMPLEMENTATION.md](docs/REDIS_IMPLEMENTATION.md), [BLOOM_FILTER_IMPLEMENTATION.md](docs/BLOOM_FILTER_IMPLEMENTATION.md), [UPDATED_SYSTEM_ARCHITECTURE.md](docs/UPDATED_SYSTEM_ARCHITECTURE.md), and [PERFORMANCE_COMPARISON.md](docs/PERFORMANCE_COMPARISON.md) for the caching design, Bloom initialization/safety rules, architecture, and benchmark methodology.
-
-No credentials are committed. Use environment variables or local ignored `.env` files; never commit real secrets.
+The currently running local instance is using an existing database whose schema and sample data predate the current migration. For this session only, Flyway and Hibernate schema validation were disabled to avoid modifying that database. Bloom initialization encountered a legacy username that violates the present ASCII validation rules and left the filter unready, so checks use MySQL. Redis is not running, so cache operations fall back. These temporary settings are not the recommended setup for a fresh local environment; use a disposable database created from the current Flyway migration and start Redis to exercise the full flow.
